@@ -1,0 +1,388 @@
+# -*- coding: utf-8 -*-
+"""
+Вкладка результатів — перегляд графіків та метрик
+"""
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import os
+
+from utils.theme import COLORS, FONTS, DISEASE_CLASSES
+from ui.widgets import ModernButton, MetricBadge
+
+
+class ResultsTab:
+    """Вкладка для перегляду результатів навчання та графіків."""
+    
+    def __init__(self, parent, shared_state: dict):
+        self.shared_state = shared_state
+        self._plot_images  = {}
+        self._current_plot = None
+        
+        self.frame = tk.Frame(parent, bg=COLORS['bg_dark'])
+        self._build_ui()
+    
+    def _build_ui(self):
+        # Верхня панель заголовку
+        header = tk.Frame(self.frame, bg=COLORS['bg_dark'])
+        header.pack(fill='x', padx=16, pady=(12, 0))
+        
+        tk.Label(header, text="📊  Результати навчання та оцінки",
+                  bg=COLORS['bg_dark'], fg=COLORS['text_primary'],
+                  font=FONTS['heading']).pack(side='left')
+        
+        # Кнопки дій
+        btn_row = tk.Frame(header, bg=COLORS['bg_dark'])
+        btn_row.pack(side='right')
+        
+        ModernButton(btn_row, text="Відкрити папку", icon="📁",
+                      style='secondary',
+                      command=self._open_results_dir).pack(side='left', padx=(0, 6))
+        ModernButton(btn_row, text="Оновити", icon="🔄",
+                      style='secondary',
+                      command=self.refresh).pack(side='left')
+        
+        tk.Frame(self.frame, bg=COLORS['border'], height=1).pack(fill='x', padx=16, pady=8)
+        
+        # Метрики зверху
+        self._metrics_frame = tk.Frame(self.frame, bg=COLORS['bg_dark'])
+        self._metrics_frame.pack(fill='x', padx=16, pady=(0, 8))
+        self._build_metrics_row()
+        
+        tk.Frame(self.frame, bg=COLORS['border'], height=1).pack(fill='x', padx=16, pady=4)
+        
+        # Головна область: ліво (список графіків) | право (перегляд)
+        content = tk.Frame(self.frame, bg=COLORS['bg_dark'])
+        content.pack(fill='both', expand=True, padx=16, pady=(4, 16))
+        
+        # === ЛІВА: Список графіків ===
+        left = tk.Frame(content, bg=COLORS['bg_medium'], width=220)
+        left.pack(side='left', fill='y', padx=(0, 8))
+        left.pack_propagate(False)
+        
+        tk.Label(left, text="📂  Графіки",
+                  bg=COLORS['bg_medium'], fg=COLORS['text_primary'],
+                  font=FONTS['subhead']).pack(anchor='w', padx=12, pady=(12, 6))
+        
+        tk.Frame(left, bg=COLORS['border'], height=1).pack(fill='x', padx=12)
+        
+        # Список графіків
+        self._plot_list = tk.Listbox(
+            left,
+            bg=COLORS['bg_medium'],
+            fg=COLORS['text_secondary'],
+            selectbackground=COLORS['bg_light'],
+            selectforeground=COLORS['accent_blue'],
+            font=FONTS['label'],
+            relief='flat', bd=0,
+            activestyle='none',
+            cursor='hand2',
+        )
+        self._plot_list.pack(fill='both', expand=True, padx=4, pady=4)
+        self._plot_list.bind('<<ListboxSelect>>', self._on_plot_select)
+        
+        # Кнопки дій
+        btn_frame = tk.Frame(left, bg=COLORS['bg_medium'])
+        btn_frame.pack(fill='x', padx=8, pady=8)
+        
+        ModernButton(btn_frame, text="Зберегти всі", style='secondary',
+                      command=self._save_all_plots).pack(fill='x', pady=(0, 4))
+        ModernButton(btn_frame, text="Звіт .txt", style='secondary',
+                      command=self._open_report).pack(fill='x')
+        
+        # === ПРАВА: Перегляд графіку ===
+        right = tk.Frame(content, bg=COLORS['bg_medium'])
+        right.pack(side='right', fill='both', expand=True)
+        
+        # Назва графіку
+        self._plot_title = tk.Label(right, text="Оберіть графік зі списку",
+                                     bg=COLORS['bg_medium'],
+                                     fg=COLORS['text_secondary'],
+                                     font=FONTS['subhead'])
+        self._plot_title.pack(anchor='w', padx=12, pady=(12, 4))
+        
+        tk.Frame(right, bg=COLORS['border'], height=1).pack(fill='x', padx=12, pady=4)
+        
+        # Canvas для зображення
+        self._img_frame = tk.Frame(right, bg=COLORS['bg_medium'])
+        self._img_frame.pack(fill='both', expand=True, padx=8, pady=8)
+        
+        self._img_canvas = tk.Canvas(self._img_frame,
+                                      bg=COLORS['bg_dark'],
+                                      highlightthickness=0,
+                                      cursor='hand2')
+        self._img_canvas.pack(fill='both', expand=True)
+        
+        # Навігаційні кнопки
+        nav = tk.Frame(right, bg=COLORS['bg_medium'])
+        nav.pack(fill='x', padx=12, pady=(0, 8))
+        
+        self._btn_prev = ModernButton(nav, text="◀ Попередній",
+                                       style='secondary',
+                                       command=self._prev_plot)
+        self._btn_prev.pack(side='left')
+        
+        self._btn_next = ModernButton(nav, text="Наступний ▶",
+                                       style='secondary',
+                                       command=self._next_plot)
+        self._btn_next.pack(side='right')
+        
+        self._plot_index_label = tk.Label(nav, text="",
+                                           bg=COLORS['bg_medium'],
+                                           fg=COLORS['text_secondary'],
+                                           font=FONTS['label'])
+        self._plot_index_label.pack(side='left', padx=12)
+        
+        # Початковий порожній стан
+        self._show_empty_state()
+    
+    def _build_metrics_row(self):
+        """Рядок з метриками зверху."""
+        for w in self._metrics_frame.winfo_children():
+            w.destroy()
+        
+        eval_r = self.shared_state.get('eval_results')
+        model  = self.shared_state.get('model')
+        
+        if eval_r is None:
+            tk.Label(self._metrics_frame,
+                      text="Метрики недоступні. Навчіть модель для перегляду результатів.",
+                      bg=COLORS['bg_dark'], fg=COLORS['text_muted'],
+                      font=FONTS['label']).pack(anchor='w')
+            return
+        
+        defs = [
+            ('🎯 Accuracy',   f"{eval_r['accuracy']*100:.2f}%",  COLORS['accent_blue']),
+            ('📐 F1 Macro',   f"{eval_r['f1_macro']*100:.2f}%",  COLORS['accent_green']),
+            ('📏 Precision',  f"{eval_r['precision']*100:.2f}%", COLORS['accent_yellow']),
+            ('📡 Recall',     f"{eval_r['recall']*100:.2f}%",    COLORS['accent_orange']),
+        ]
+        if eval_r.get('auc'):
+            defs.append(('📈 AUC-ROC', f"{eval_r['auc']*100:.2f}%", COLORS['accent_purple']))
+        
+        if model:
+            import time as _t
+            mins = model.training_time / 60
+            defs.append(('⏱️ Час навч.', f"{mins:.1f} хв", COLORS['text_secondary']))
+        
+        for i, (label, value, color) in enumerate(defs):
+            card = tk.Frame(self._metrics_frame, bg=COLORS['bg_card'])
+            card.grid(row=0, column=i, padx=4, sticky='ew')
+            self._metrics_frame.columnconfigure(i, weight=1)
+            
+            tk.Label(card, text=value, bg=COLORS['bg_card'], fg=color,
+                      font=("Segoe UI", 16, "bold")).pack(pady=(10, 2))
+            tk.Label(card, text=label, bg=COLORS['bg_card'],
+                      fg=COLORS['text_secondary'],
+                      font=FONTS['small']).pack(pady=(0, 10))
+    
+    def _show_empty_state(self):
+        self._img_canvas.delete('all')
+        w = self._img_canvas.winfo_width() or 600
+        h = self._img_canvas.winfo_height() or 400
+        self._img_canvas.create_text(
+            300, 200,
+            text="📊\n\nГрафіки з'являться після навчання моделі",
+            fill=COLORS['text_muted'], font=FONTS['body'],
+            justify='center'
+        )
+    
+    def refresh(self):
+        """Оновлення вкладки після навчання."""
+        self._build_metrics_row()
+        self._load_plots()
+    
+    def _load_plots(self):
+        """Завантаження графіків з папки результатів."""
+        results_dir = self.shared_state.get('results_dir')
+        if not results_dir:
+            return
+        
+        plots_dir = os.path.join(results_dir, "plots")
+        if not os.path.isdir(plots_dir):
+            return
+        
+        self._plot_list.delete(0, 'end')
+        self._plot_images.clear()
+        
+        plot_files = sorted([
+            f for f in os.listdir(plots_dir)
+            if f.endswith('.png')
+        ])
+        
+        plot_names = {
+            '01_training_curves.png':    '📈 Криві навчання',
+            '02_confusion_matrix.png':   '🔢 Матриця плутанини',
+            '03_class_metrics.png':      '📊 Метрики по класах',
+            '04_roc_curves.png':         '📉 ROC криві',
+            '05_data_distribution.png':  '🥧 Розподіл даних',
+            '06_prediction_analysis.png':'🎯 Аналіз передбачень',
+            '07_metrics_dashboard.png':  '🏆 Зведений дашборд',
+            '08_confidence_analysis.png':'🔍 Аналіз впевненості',
+        }
+        
+        self._plot_paths = []
+        for fname in plot_files:
+            path = os.path.join(plots_dir, fname)
+            name = plot_names.get(fname, fname)
+            self._plot_list.insert('end', f"  {name}")
+            self._plot_paths.append((name, path))
+        
+        if self._plot_paths:
+            self._plot_list.selection_set(0)
+            self._load_plot_image(0)
+    
+    def _on_plot_select(self, event):
+        sel = self._plot_list.curselection()
+        if sel:
+            self._load_plot_image(sel[0])
+    
+    def _load_plot_image(self, index: int):
+        """Завантаження та відображення графіку."""
+        if not hasattr(self, '_plot_paths') or not self._plot_paths:
+            return
+        
+        index = max(0, min(index, len(self._plot_paths) - 1))
+        self._current_plot_index = index
+        
+        name, path = self._plot_paths[index]
+        self._plot_title.config(text=name)
+        self._plot_index_label.config(
+            text=f"{index+1} / {len(self._plot_paths)}"
+        )
+        
+        try:
+            from PIL import Image, ImageTk
+            
+            img = Image.open(path)
+            
+            # Підлаштування під розмір canvas
+            self._img_canvas.update_idletasks()
+            cw = max(self._img_canvas.winfo_width(), 400)
+            ch = max(self._img_canvas.winfo_height(), 300)
+            
+            img.thumbnail((cw, ch), Image.LANCZOS)
+            
+            self._current_tk_img = ImageTk.PhotoImage(img)
+            self._img_canvas.delete('all')
+            
+            x = cw // 2
+            y = ch // 2
+            self._img_canvas.create_image(x, y, anchor='center',
+                                           image=self._current_tk_img)
+            
+            # Клік для збільшення
+            self._img_canvas.bind('<Button-1>',
+                                   lambda e, p=path: self._open_full_image(p))
+        
+        except Exception as e:
+            self._img_canvas.delete('all')
+            self._img_canvas.create_text(
+                300, 200, text=f"Помилка завантаження:\n{e}",
+                fill=COLORS['accent_orange'], font=FONTS['body'],
+                justify='center'
+            )
+    
+    def _open_full_image(self, path: str):
+        """Відкриття зображення у системному переглядачі."""
+        try:
+            import subprocess, sys
+            if sys.platform == 'win32':
+                os.startfile(path)
+            elif sys.platform == 'darwin':
+                subprocess.run(['open', path])
+            else:
+                subprocess.run(['xdg-open', path])
+        except Exception as e:
+            messagebox.showerror("Помилка", f"Не вдалося відкрити файл:\n{e}")
+    
+    def _prev_plot(self):
+        if hasattr(self, '_current_plot_index') and self._current_plot_index > 0:
+            new_idx = self._current_plot_index - 1
+            self._plot_list.selection_clear(0, 'end')
+            self._plot_list.selection_set(new_idx)
+            self._load_plot_image(new_idx)
+    
+    def _next_plot(self):
+        if hasattr(self, '_current_plot_index') and hasattr(self, '_plot_paths'):
+            if self._current_plot_index < len(self._plot_paths) - 1:
+                new_idx = self._current_plot_index + 1
+                self._plot_list.selection_clear(0, 'end')
+                self._plot_list.selection_set(new_idx)
+                self._load_plot_image(new_idx)
+    
+    def _open_results_dir(self):
+        results_dir = self.shared_state.get('results_dir')
+        if not results_dir:
+            messagebox.showinfo("Інформація",
+                                 "Папка результатів ще не створена.\n"
+                                 "Запустіть навчання моделі.")
+            return
+        
+        try:
+            import subprocess, sys
+            plots_dir = os.path.join(results_dir, "plots")
+            target = plots_dir if os.path.isdir(plots_dir) else results_dir
+            if sys.platform == 'win32':
+                os.startfile(target)
+            elif sys.platform == 'darwin':
+                subprocess.run(['open', target])
+            else:
+                subprocess.run(['xdg-open', target])
+        except Exception as e:
+            messagebox.showerror("Помилка", str(e))
+    
+    def _save_all_plots(self):
+        """Копіювання всіх графіків у вибрану папку."""
+        if not hasattr(self, '_plot_paths') or not self._plot_paths:
+            messagebox.showinfo("Інформація", "Немає графіків для збереження.")
+            return
+        
+        dest = filedialog.askdirectory(title="Оберіть папку для збереження графіків")
+        if not dest:
+            return
+        
+        import shutil
+        count = 0
+        for name, path in self._plot_paths:
+            try:
+                shutil.copy2(path, os.path.join(dest, os.path.basename(path)))
+                count += 1
+            except Exception:
+                pass
+        
+        messagebox.showinfo("Готово", f"Збережено {count} графіків у:\n{dest}")
+    
+    def _open_report(self):
+        """Відкриття текстового звіту."""
+        results_dir = self.shared_state.get('results_dir')
+        if not results_dir:
+            messagebox.showinfo("Інформація", "Результати ще не доступні.")
+            return
+        
+        report_path = os.path.join(results_dir, "plots", "00_summary_report.txt")
+        if not os.path.isfile(report_path):
+            messagebox.showinfo("Інформація", "Звіт ще не створено.")
+            return
+        
+        # Вікно перегляду
+        win = tk.Toplevel(self.frame)
+        win.title("Звіт навчання — DermaNet")
+        win.geometry("700x500")
+        win.configure(bg=COLORS['bg_dark'])
+        
+        text = tk.Text(win, bg=COLORS['bg_dark'], fg=COLORS['text_primary'],
+                        font=FONTS['mono'], padx=20, pady=20,
+                        relief='flat', state='normal')
+        sb = ttk.Scrollbar(win, command=text.yview)
+        sb.pack(side='right', fill='y')
+        text.pack(fill='both', expand=True)
+        text.configure(yscrollcommand=sb.set)
+        
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                text.insert('end', f.read())
+        except Exception as e:
+            text.insert('end', f"Помилка читання: {e}")
+        
+        text.config(state='disabled')
